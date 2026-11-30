@@ -1,5 +1,5 @@
 # Prediction for coPapersDBLP, made BEFORE running it
-(from the k49_norm_10NN and com-Amazon runs on the Ryzen 7 5700X, OpenMP; commit this file before running `bench.sh dblp`)
+(from the k49_norm_10NN and com-Amazon runs on the Ryzen 7 5700X, OpenMP; committed before running `bench.sh dblp`)
 
 coPapersDBLP: n = 540,486 (1.61x com-Amazon), nnz = 30,491,458 (16.5x com-Amazon), unweighted, L = 9 (as com-Amazon).
 

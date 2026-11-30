@@ -17,7 +17,7 @@
 
 const char *backend_name = "cilk";
 /* The OpenCilk runtime starts BEFORE main and reads CILK_NWORKERS then, so
- * setting it here is too late (first version of this code: -t was ignored
+ * setting it here is too late (an earlier version did, and -t was ignored
  * and every run used all hardware threads). Fix: if the variable does not
  * already say p, set it and restart the program (execv), so the new runtime
  * reads it. Then check that the runtime really has p workers. */

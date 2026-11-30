@@ -2,11 +2,10 @@
 # Run every measurement of the report and save the raw data in results/.
 #
 #   bash scripts/bench.sh small     # k49_norm_10NN and com-Amazon (run this first)
-#   bash scripts/bench.sh dblp      # coPapersDBLP (run AFTER writing your prediction)
+#   bash scripts/bench.sh dblp      # coPapersDBLP (run after the prediction in results/prediction-dblp.md)
 #   bash scripts/bench.sh all       # both
 #
-# For clean timings: plug in the laptop / close other programs, and run nothing
-# else meanwhile. The whole thing takes a few minutes.
+# For clean timings, run nothing else meanwhile. It takes a few minutes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

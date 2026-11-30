@@ -6,9 +6,10 @@
 \usepackage{amsmath}
 \usepackage{graphicx}
 \usepackage{booktabs}
+\usepackage{array}
 \usepackage{caption}
 \usepackage[hidelinks]{hyperref}
-\captionsetup{font=small,labelfont=bf,skip=3pt}
+\captionsetup{font=small,labelfont=bf,skip=3pt,justification=raggedright,singlelinecheck=true}
 \setlength{\parskip}{2pt}
 \setlength{\parindent}{1em}
 \setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
@@ -16,135 +17,156 @@
 \newcommand{\code}[1]{\texttt{#1}}
 
 \title{\vspace{-1.2cm}Seeing a Graph: one t-SNE gradient with Barnes--Hut,\\in parallel with Pthreads, OpenMP and OpenCilk}
-% TODO: your name and AEM
-\author{Your Name (AEM 0000) --- Parallel \& Distributed Computer Systems 2026, Homework 1\\
+\author{Christos Triantafyllidis (AEM 11373) --- Parallel \& Distributed Computer Systems 2026, Homework 1\\
 \small Code and data: \url{https://github.com/xristos05/pds-hw1}}
 \date{\vspace{-0.9cm}}
 
 \begin{document}
 \maketitle
 
-\section{Approach}
+\section{What the program does}
 
-We compute $\partial C/\partial y_i = 4(F^{\mathrm{attr}}_i - F^{\mathrm{rep}}_i)$ at the given state $Y_0$, with $u=10$ and $\theta=0.5$.
-The code is split in two parts. One file, \code{kernels.h}, holds the work for a single row, point, leaf or chunk; all versions share it.
-Four small backends (\code{seq.c}, \code{omp.c}, \code{pth.c}, \code{cilk.c}) only decide which thread runs which chunk.
-Every chunk size is fixed, and $Z$ is summed per chunk of 256 points and then over the chunks in order.
-We compile with \code{-ffp-contract=off}, so gcc and clang round the same way.
-As a result the four versions give \emph{bit-identical} $\beta$, $F^{\mathrm{attr}}$, $F^{\mathrm{rep}}$ and $Z$ for every number of threads; the benchmark script checks this for every version.
+t-SNE draws a graph in 2D: every node becomes a point, and the points move step by step until connected nodes sit close together.
+Each step follows the gradient $4(F^{\mathrm{attr}}-F^{\mathrm{rep}})$, and the homework asks for one such step, at the given positions $Y_0$, with $u=10$ and $\theta=0.5$.
+There are two forces. Every edge pulls its two nodes together (\emph{attraction}); this only involves the edges, so it is cheap.
+Every pair of points pushes apart (\emph{repulsion}); done exactly, this involves all $n^2$ pairs, which for coPapersDBLP is about $3\cdot10^{11}$.
+Barnes--Hut makes the repulsion affordable: a group of points far away pushes almost like a single point at their center of mass.
 
-\textbf{Graph and $P$.} $W$ is symmetric, so its CSC form read from the file is also its CSR form. Column indices are stored as \code{int32} to halve the index traffic, and $P$ is stored with the same pattern as $W$.
-For row $i$ we bisect on $\beta_i$ using $\ell_k=\log(w_{ik}/\max_k w_{ik})\le 0$, so $e^{\beta\ell_k}\le1$ and nothing overflows. The entropy is $H=\log S-\beta\sum_k e^{\beta\ell_k}\ell_k/S$ with $S=\sum_k e^{\beta\ell_k}$; we stop when $|H-\log\min(u,d_i)|<10^{-5}$.
-Uniform rows skip the bisection. This covers every row of an unweighted graph.
-Symmetrization finds the entry $(j,i)$ by binary search in the sorted row $j$. It is a separate parallel loop after a barrier, because row $i$ reads $p_{i|j}$ from row $j$.
+I wrote four versions that do the same work: sequential, Pthreads, OpenMP and OpenCilk.
+The work for one node or one point is written once, in \code{kernels.h}; each version only decides which thread does which part.
+All four give \emph{exactly} the same numbers, bit for bit, for any number of threads; the benchmark script checks this every time.
 
-\textbf{Attraction} is $F^{\mathrm{attr}}_i=\sum_j A_{ij}(y_i-y_j)$, with $A_{ij}=p_{ij}/(1+d_{ij}^2)$ computed on the fly. This is a sparse $\times$ dense ($n\times2$) product.
-It streams \code{col} and \code{P} once and gathers $y_j$ at random, so it does $O(\mathrm{nnz})$ work at about 12 bytes per handful of flops.
+\section{How it works}
 
-\textbf{Quadtree: fixed depth.} The leaves form a $2^L\times2^L$ grid over the bounding square. Level $l$ is a dense array of $4^l$ cells, numbered in Morton (Z-order), so the children of cell $c$ are $4c,\dots,4c{+}3$.
-Each cell stores its point count and its center of mass. A counting sort orders the points by leaf; because of the Morton order, the points of \emph{every} cell at every level are then contiguous in memory.
-The parallel counting sort is stable and has five steps. (1)~Each thread finds the bounding box of one block of points. (2)~Each thread computes the leaf codes of its block and a histogram of leaves. (3)~We total each block of 4096 leaves and scan these totals. (4)~We compute the start of each leaf and the first slot of each thread inside each leaf. (5)~Each thread scatters its points.
-Stability makes the order identical to the sequential sort. Centers of mass are computed from the leaves upward, one parallel loop per level; levels with fewer than 4096 cells run sequentially.
+\textbf{Step 1: $P$, how much each node cares about each neighbor.} For each node I look for a ``sharpness'' $\beta_i$ such that the node behaves as if it had about $u=10$ neighbors. I find $\beta_i$ by bisection: try a value, see if the result is too sharp or too flat, halve the interval, repeat.
+To avoid overflow I work with $\log(w/w_{\max})\le0$. On the two unweighted graphs all weights in a row are equal, so the bisection is skipped ($\beta_i=0$).
+Then $P$ is made symmetric, $p_{ij}=(p_{j|i}+p_{i|j})/2n$, finding the entry $(j,i)$ by binary search in row $j$.
 
-\textbf{Walk.} Each point uses an explicit stack. A cell is accepted when $r^2_{\text{diag}}<\theta^2 d^2$, compared as squares so no square root is needed. Inside a leaf, the points are added one by one and the point itself is skipped by its sorted index.
-A cell that contains $y_i$ is never accepted, because there $d\le r_{\text{diag}}$, so $r/d\ge1>\theta$.
-The points are walked in Morton order, in chunks of 256. Consecutive points open almost the same cells, which keeps them in cache.
+\textbf{Step 2: attraction.} For each node, add up the pulls from its neighbors: $F^{\mathrm{attr}}_i=\sum_j p_{ij}(y_i-y_j)/(1+d_{ij}^2)$.
+In matrix terms this is a sparse matrix (the graph) times a dense $n\times2$ matrix (the positions). It costs about 10 operations per edge but reads about 12 bytes per edge from memory, so memory speed, not the processor, limits it.
 
-\textbf{The three models.} \emph{OpenMP:} \code{schedule(dynamic,256)} for $P$, the attraction and the walk, because rows and points vary in cost: degrees run from 1 to 3{,}299, and points in dense regions open more cells. The tree build uses \code{static} blocks, one per thread, and the scans use \code{single}.
-\emph{Pthreads:} threads are created at each parallel loop. They take chunks from a shared counter with \code{\_\_atomic\_fetch\_add}, which is dynamic scheduling, and the join acts as the barrier. One-block-per-thread loops use the same helper.
-\emph{OpenCilk:} \code{cilk\_for} over the same chunks with \code{grainsize 1}, balanced by work stealing. The worker count is set through \code{CILK\_NWORKERS} (see the bug in Section~\ref{sec:bug}).
+\textbf{Step 3: the quadtree.} I use a tree of \emph{fixed depth} $L$: the square around the points is cut into a $2^L\times2^L$ grid of leaves, and each coarser level groups 4 cells into one.
+Cells are numbered in Morton (Z-curve) order, so the 4 children of cell $c$ are simply $4c,\dots,4c{+}3$, and each level is a plain array.
+I sort the points by leaf with a counting sort; after that, the points of any cell sit next to each other in memory. Each cell stores how many points it has and their center of mass.
+I choose $L=\lceil\log_4(n/4)\rceil$, about 4 points per non-empty leaf: $L=7$ for k49 and $L=9$ for the two larger graphs.
 
-\textbf{Machine.} AMD Ryzen 7 5700X, 8 cores and 16 hardware threads (SMT), 4\,MB L2 and 32\,MB L3. Ubuntu 24.04 under WSL2 with 15\,GiB of RAM visible. gcc 13.3 (OpenMP, Pthreads) and OpenCilk 3.0 (clang 19.1.7), with \code{-O3 -march=native -ffp-contract=off}.
-Each time is the fastest of 5 runs; file reading is not timed. Raw data: \code{results/*.csv}; plots: \code{scripts/plots.py}.
+\textbf{Step 4: the walk.} For each point I go down the tree from the root. A cell far enough away (its diagonal divided by its distance is below $\theta$) counts as one heavy point; otherwise I look at its 4 children. Inside a leaf, the points are added one by one.
+This gives $F^{\mathrm{rep}}$ and the normalizing sum $Z$ over all pairs. For example, one point of k49 needs 247 cells and 318 single points instead of all 38{,}546 points.
 
-\section{Correctness}
-Compared with the reference files, $\beta$ agrees to $1.2\cdot10^{-4}$ on \code{k49\_norm\_10NN}, which is the bisection tolerance; the unweighted graphs have uniform rows, so $\beta=0$ exactly. $F^{\mathrm{attr}}$ agrees to $1.3\cdot10^{-5}$ on k49 and to round-off ($2\cdot10^{-15}$) on the unweighted graphs.
-At $\theta=0.5$ the error of $F^{\mathrm{rep}}$ ($\max|x-x_{\mathrm{ref}}|/\max|x_{\mathrm{ref}}|$) is $8.9\cdot10^{-3}$, $8.1\cdot10^{-3}$ and $5.6\cdot10^{-3}$ on k49, com-Amazon and coPapersDBLP; the relative error of $Z$ is $5.1$, $4.8$ and $3.6\cdot10^{-3}$.
-At $\theta=0.1$ these errors fall below $6\cdot10^{-5}$ ($F^{\mathrm{rep}}$) and $3\cdot10^{-5}$ ($Z$), which shows that the remaining error is the approximation itself, not a defect in the code.
-The direct $O(n^2)$ sum agrees with the reference to $1.2\cdot10^{-4}$, the accuracy of the reference itself, which was computed with Barnes--Hut at $\theta=0.1$.
+\section{How the work is split among threads}
 
-\section{Results}
+The rows of $P$, the rows of the attraction and the points of the walk are independent of each other, so they can run in parallel. The difficulty is that they cost very different amounts: on coPapersDBLP a node has between 1 and 3{,}299 neighbors, and points in crowded regions open more cells.
+So instead of giving each thread a fixed share, I cut the work into chunks of 256 rows or points and hand them out as threads become free (dynamic scheduling).
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.8cm} >{\raggedright\arraybackslash}p{4.4cm} >{\raggedright\arraybackslash}p{4.4cm} >{\raggedright\arraybackslash}p{4.0cm}}
+\toprule
+Phase & OpenMP & Pthreads & OpenCilk\\
+\midrule
+$P$, attraction, walk & \code{parallel for schedule(dynamic)} over chunks & threads take the next chunk from a shared atomic counter & \code{cilk\_for} over chunks; idle workers steal work\\
+Tree build & one block of points per thread & one thread per block & \code{cilk\_for} over blocks\\
+Centers of mass & one parallel loop per tree level & same & same\\
+\bottomrule
+\end{tabular}
+\caption{Who does what. $P$ needs two loops with a wait between them (the symmetric step reads other rows); the tree needs one wait per level.}
+\label{tab:models}
+\end{table}
+
+The tree build is a parallel counting sort: each thread counts how many of its points fall in each leaf, the counts are added up, and each thread then copies its points to their place. Because the order is the same as in the sequential sort, the results are identical.
+
+\textbf{Machine.} AMD Ryzen 7 5700X: 8 cores, 16 threads (2 per core), 32\,MB cache. Ubuntu 24.04 in WSL2, gcc 13.3 and OpenCilk 3.0, \code{-O3 -march=native}. Each time is the best of 5 runs; reading the files is not timed.
+
+\section{Is it correct?}
+Against the reference files: $\beta$ agrees to $1.2\cdot10^{-4}$ on k49 (the bisection tolerance) and exactly on the other graphs; $F^{\mathrm{attr}}$ agrees to $10^{-5}$ or better.
+Barnes--Hut is an approximation: at $\theta=0.5$ the error of $F^{\mathrm{rep}}$ is below $9\cdot10^{-3}$ and of $Z$ below $5.1\cdot10^{-3}$ on all three graphs, and at $\theta=0.1$ both drop below $6\cdot10^{-5}$. So the remaining error comes from the approximation, not from a mistake in the code.
+
+\section{How much do Barnes--Hut and the threads help?}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{l r r r r r}
+\toprule
+ & All pairs, & Barnes--Hut, & Barnes--Hut, & Gain from & Total\\
+Graph ($n$, edges) & 1 thread & 1 thread & 16 threads & threads & gain\\
+\midrule
+k49\_norm\_10NN (38\,k, 0.3\,M) & 1.75 s & 0.135 s & 0.019 s & 7.3$\times$ & 95$\times$\\
+com-Amazon (335\,k, 0.9\,M) & $\approx$127 s & 0.778 s & 0.098 s & 8.0$\times$ & $\approx$1{,}300$\times$\\
+coPapersDBLP (540\,k, 15.2\,M) & $\approx$330 s & 2.02 s & 0.301 s & 6.7$\times$ & $\approx$1{,}100$\times$\\
+\bottomrule
+\end{tabular}
+\caption{Time for one gradient. ``All pairs'' is measured on k49 and estimated for the larger graphs by scaling with $n^2$. 16 threads: OpenMP.}
+\label{tab:raw}
+\end{table}
+
+Table~\ref{tab:raw} shows the two gains together. Without any tricks (all pairs, one thread), one gradient of coPapersDBLP would take about 5.5 minutes.
+Barnes--Hut alone brings it to 2.0 seconds, and the threads bring it to 0.30 seconds. A typical t-SNE run takes about 1{,}000 such steps: that is roughly 92 hours without tricks, 34 minutes with Barnes--Hut on one thread, and 5 minutes with Barnes--Hut on 16 threads.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\textwidth]{figs/speedup.pdf}
-\caption{Speedup of the whole gradient (all phases) over the sequential version. The dotted line marks the 8 physical cores; beyond it, two threads share a core.}
+\caption{Speedup of the whole gradient over the sequential version. The dotted line marks the 8 real cores.}
 \label{fig:speedup}
-\end{figure}
-
-\begin{figure}[t]
-\centering
-\includegraphics[width=\textwidth]{figs/phases.pdf}
-\caption{Time of each phase against the number of threads (OpenMP; Pthreads and OpenCilk are similar, see \code{results/timings.csv}).}
-\label{fig:phases}
 \end{figure}
 
 \begin{table}[t]
 \centering\small
 \input{table_phases.tex}
-\caption{Phase times in ms, sequential ($p{=}1$) and OpenMP with 16 threads, and the speedup $S$. Graph sizes: $n=$ 38{,}547 / 334{,}863 / 540{,}486; $\mathrm{nnz}=$ 0.62\,M / 1.85\,M / 30.5\,M.}
+\caption{Time of each phase in ms, on 1 thread and on 16 threads (OpenMP), and the speedup $S$.}
 \label{tab:phases}
 \end{table}
 
-All three models reach a speedup of 6.1--8.0 on the whole gradient at 16 threads (Fig.~\ref{fig:speedup}).
-OpenMP and OpenCilk are within a few percent of each other. Pthreads is slower on the smallest graph because it creates threads at every parallel loop; on k49 each phase takes only a few milliseconds.
-Up to 4 threads the speedup is close to ideal, and at 8 threads it is 5.4--6.7. Beyond 8, the hardware threads share cores, and the extra gain is small (Fig.~\ref{fig:phases}, Table~\ref{tab:phases}). The phases scale differently:
-
-\textbf{Walk}, 7.9--8.7$\times$. This is the largest phase and it is compute-bound: each point does independent work on a tree that fits in cache. It scales almost linearly up to 8 cores, and SMT adds another 10--30\%: two threads on one core hide each other's memory latency while walking the tree. Its cost grows as $n\log n$: 1.62, 2.14 and 2.19\,$\mu$s per point.
-\textbf{$P$.} On k49 the bisection is compute-bound and scales 8.0$\times$. On the unweighted graphs, $P$ is only the symmetrization: about 26\,ns per nonzero, mostly binary searches into random rows, which are cache misses. Its speedup drops to 6.5$\times$ (Amazon) and 5.9$\times$ (DBLP, whose 0.6\,GB of arrays do not fit in the 32\,MB L3).
-\textbf{Attraction}, only 3.3--5.4$\times$. It is memory-bound: on DBLP, 30.5\,M nonzeros $\times$ 12 bytes stream in 14\,ms, about 26\,GB/s plus the gathers of $y_j$. More cores do not add memory bandwidth, so its speedup stops near $p=6$ (Fig.~\ref{fig:phases}).
-The rows differ greatly in length (DBLP degree 1 to 3{,}299). Dynamic chunks of 256 rows balance them; with static rows, one thread would get many more nonzeros. Long rows also amortize the per-row overhead, so DBLP costs 1.5\,ns per nonzero against 3.0 on Amazon.
-\textbf{Tree build and centers of mass} take a few milliseconds and barely scale (0.4--1.6$\times$). The per-thread histograms cost $O(p\cdot4^L)$, which grows with $p$; the upper levels of the tree are small and run sequentially, with a barrier per level. Pthreads pays for creating threads at each of the 5 loops of the build. Together these phases take at most 5\% of the time, so their poor scaling hardly affects the total.
+\textbf{Why not 16$\times$?} All three models reach 6.1--8.0$\times$ on 16 threads (Fig.~\ref{fig:speedup}). Up to 4 threads the speedup is almost ideal. The processor has only 8 real cores; beyond 8, two threads share a core, which helps only a little.
+Each phase stops for a different reason (Table~\ref{tab:phases}):
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{Walk, 8.2$\times$.} The largest phase. It is pure computation on a tree that fits in the cache, and the points are independent, so it scales best.
+\item \textbf{$P$, 5.9$\times$ on DBLP} (8.0$\times$ on k49, where the bisection is real computation). On the unweighted graphs it is mostly a binary search into a random row for each edge, and DBLP's 0.6\,GB of arrays do not fit in the 32\,MB cache, so threads often wait for memory.
+\item \textbf{Attraction, 3.3$\times$ on DBLP.} It is limited by memory speed: 30.5 million entries $\times$ 12 bytes in 14\,ms is about 26\,GB/s. More threads do not make memory faster, so it stops improving after about 6 threads. Long rows help it on one thread: 1.5\,ns per edge on DBLP against 3.0 on com-Amazon.
+\item \textbf{Tree build and centers of mass} take a few milliseconds and barely speed up: each thread keeps its own count for every leaf, which grows with the number of threads, and the tree must wait at every level. Together they are under 5\% of the time.
+\end{itemize}
+OpenMP and OpenCilk are within a few percent of each other. Pthreads creates new threads at every parallel loop, which costs little on DBLP but shows on the small k49 (6.1$\times$ against 7.3$\times$).
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\textwidth]{figs/depth.pdf}
-\caption{Tree depth $L$ against time (OpenMP, 16 threads). Too shallow: long direct sums in crowded leaves. Too deep: many cells to visit, and the build grows as $p\cdot4^L$.}
+\caption{Effect of the tree depth $L$ (OpenMP, 16 threads). Too shallow: crowded leaves. Too deep: too many cells and a slower build.}
 \label{fig:depth}
 \end{figure}
 
-\textbf{Choice of depth $L$} (Fig.~\ref{fig:depth}). The best depth is $L=7$ ($128\times128$) for k49 and $L=9$ ($512\times512$) for com-Amazon and coPapersDBLP, which is 3--4 points per occupied leaf.
-With fewer levels the walk is up to 45$\times$ slower: on DBLP at $L=5$ it takes 6.4\,s instead of 0.14\,s, because every leaf holds hundreds of points that are summed directly. With more levels the walk visits more cells, and the build at 16 threads grows from 7.5\,ms ($L=9$) to 61\,ms ($L=11$).
-We therefore choose $L=\lceil\log_4(n/4)\rceil$ (about 4 points per leaf), which picks the best $L$ for all three graphs. It also adapts to graphs of a million nodes, giving $L=9$ or $10$.
+\textbf{Tree depth} (Fig.~\ref{fig:depth}). The fastest depth is $L=7$ for k49 and $L=9$ for the other two, which is exactly what my rule picks. A shallow tree has crowded leaves: on DBLP at $L=5$ the walk takes 6.4\,s instead of 0.14\,s. A deep tree has too many cells: at $L=11$ the build takes 61\,ms instead of 7.5\,ms.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\textwidth]{figs/crossover_theta.pdf}
-\caption{Left: repulsion time on the first $m$ points of k49, Barnes--Hut (build + centers of mass + walk) against the direct sum. Right: opening angle $\theta\in\{0.1,0.25,0.5,0.75,1\}$, accuracy against walk time.}
+\caption{Left: Barnes--Hut against all pairs on the first $m$ points of k49. Right: the opening angle $\theta$, accuracy against time.}
 \label{fig:cross}
 \end{figure}
 
-\textbf{Barnes--Hut against the direct sum} (Fig.~\ref{fig:cross}, left). On k49 the parallel direct $O(n^2)$ sum takes 1.68\,s on 1 thread and 0.247\,s on 16. Barnes--Hut takes 0.063\,s and 0.0083\,s, which is \textbf{27$\times$ and 30$\times$ faster}.
-The direct sum grows as $m^2$ and Barnes--Hut as about $m\log m$; the two cross between $m=500$ and $1000$ points for both 1 and 16 threads. Below that, the direct sum wins: no tree to build, and a simple inner loop.
-\textbf{$\theta$} (Fig.~\ref{fig:cross}, right) trades accuracy for time. From $\theta=0.1$ to $1$ the walk becomes 42--56$\times$ faster and the error grows from $10^{-5}$ to $4\cdot10^{-2}$. At $\theta=0.5$ the error is below $10^{-2}$ on all three graphs.
+\textbf{When is Barnes--Hut worth it, and the choice of $\theta$} (Fig.~\ref{fig:cross}). On k49 Barnes--Hut is 27$\times$ faster than all pairs on 1 thread and 30$\times$ on 16. With fewer than about 500--1{,}000 points the simple all-pairs loop wins, because there is no tree to build.
+A larger $\theta$ accepts more cells as ``far'': from $\theta=0.1$ to $1$ the walk becomes 42--56$\times$ faster while the error grows from $10^{-5}$ to $4\cdot10^{-2}$. $\theta=0.5$ keeps the error under 1\%.
 
 \section{Predict, then measure: coPapersDBLP}
 
 \begin{table}[t]
 \centering\small
 \input{table_prediction.tex}
-\caption{coPapersDBLP, OpenMP, times in ms. The prediction was committed to the repository (\code{results/prediction-dblp.md}) before the run.}
+\caption{coPapersDBLP, OpenMP, in ms. The prediction was committed to the repository (\code{results/prediction-dblp.md}) before the run.}
 \label{tab:pred}
 \end{table}
 
-We predicted each phase from the per-unit costs measured on k49 and com-Amazon (Table~\ref{tab:pred}).
-DBLP has 1.6$\times$ more nodes than com-Amazon but 16.5$\times$ more nonzeros, and the same $L=9$.
-The walk was predicted from $c\,n\log_2n$, with $c$ fitted on the two smaller graphs ($c=0.110$ and $0.115\,\mu$s). That came within 2\%, which confirms that the walk does not depend on the edges.
-$P$ was predicted from the cost per nonzero on com-Amazon and came within 6\%; its speedup was lower than on Amazon, as we expected once the arrays no longer fit in L3.
-The miss was the \emph{sequential} attraction, measured at half the prediction. Its cost per nonzero is not constant: com-Amazon has a median degree of 4, so its per-row overhead (loading $y_i$, storing $F_i$, starting a short loop) is spread over few nonzeros, while DBLP's median degree is 34.
-At 16 threads, however, the prediction was right (14\,ms), because there the limit is memory bandwidth, which does not depend on row length. Overall the total came within 3\% (2.06\,s against 2.0\,s) at $p=1$ and 3\% (301\,ms against 310\,ms) at $p=16$.
+Before running coPapersDBLP I predicted each phase from k49 and com-Amazon (Table~\ref{tab:pred}). DBLP has 1.6$\times$ more nodes than com-Amazon but 16.5$\times$ more edges.
+I assumed $P$ grows with the number of edges and the walk with $n\log n$. The total came within 3\%: 2.0\,s predicted and 2.06\,s measured on 1 thread, 310 and 301\,ms on 16.
+The walk was within 2\%. The miss was the attraction on 1 thread: half the predicted time. DBLP's rows are much longer (median 34 neighbors against 4), so the fixed cost of starting each row is spread over more edges. On 16 threads, where memory speed decides, the prediction was right again.
 
 \section{One bug}\label{sec:bug}
-In the first full run, OpenCilk with $p=1$ took 0.019\,s on k49. That is the same as OpenMP with 16 threads and 7$\times$ faster than the sequential version, and it held at every $p$. One worker cannot be faster than the sequential code, so the number itself was the clue.
-A 5-line test printed \code{\_\_cilkrts\_get\_nworkers()} after \code{setenv("CILK\_NWORKERS","1")} inside \code{main}: it reported all hardware threads.
-The OpenCilk runtime starts \emph{before} \code{main} and reads the variable then, so our call to \code{setenv} was too late, and every ``Cilk, $p$ threads'' run had used 16 workers.
-The fix: \code{backend\_init} sets the variable and restarts the program with \code{execv} if the variable was not already right, then aborts unless the runtime reports exactly $p$ workers.
-After the fix, Cilk at $p=1$ matches the sequential version (0.137\,s against 0.135\,s), and the whole benchmark was re-run. Lesson: always check that $p=1$ matches the sequential time.
+In the first measurements, OpenCilk on 1 thread took 0.019\,s on k49: the same as OpenMP on 16 threads, and 7$\times$ faster than the sequential version. One thread cannot beat the sequential code, so the number itself gave it away.
+A five-line test showed that the OpenCilk runtime starts \emph{before} \code{main} and reads \code{CILK\_NWORKERS} at that moment. Setting it inside \code{main} was too late, so every Cilk run had used all 16 threads.
+The fix: the program sets the variable, restarts itself with \code{execv}, and stops unless the runtime reports the right number of workers. Afterwards, Cilk on 1 thread matched the sequential time (0.137\,s against 0.135\,s), and I re-ran all measurements. Lesson: always check that 1 thread matches the sequential time.
 
 \section{Use of AI assistants}
-% TODO: rewrite in your own words; be specific about what YOU checked and changed.
-I used Claude (Anthropic) to write the first version of the code and of the benchmark and plotting scripts, and to draft this report from my measurements.
-I ran every measurement on my machine and checked every number against the raw CSV files. The Cilk bug of Section~\ref{sec:bug} was in the AI-generated code; I caught it from the impossible 1-thread timing in my results.
+I used Claude (Anthropic) to write the first version of the code, the benchmark and plotting scripts, and a first draft of this report from my measurements.
+I ran every measurement on my machine and checked the numbers in the text against the raw CSV files.
+What it got wrong: the Cilk worker count (Section~\ref{sec:bug}) was set too late in the generated code; I caught it from the impossible 1-thread timing in my results.
 
 \small
 \noindent\textbf{References.}
