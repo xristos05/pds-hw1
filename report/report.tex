@@ -142,7 +142,7 @@ OpenMP and OpenCilk are within a few percent of each other. Pthreads creates new
 \label{fig:cross}
 \end{figure}
 
-\textbf{When is Barnes--Hut worth it, and the choice of $\theta$} (Fig.~\ref{fig:cross}). On k49 Barnes--Hut is 27$\times$ faster than all pairs on 1 thread and 30$\times$ on 16. With fewer than about 500--1{,}000 points the simple all-pairs loop wins, because there is no tree to build.
+\textbf{When is Barnes--Hut worth it, and the choice of $\theta$} (Fig.~\ref{fig:cross}). On k49 I also computed the repulsion directly over all pairs, parallelized like the walk (chunks of 256 points): it takes 1.68\,s on 1 thread and 0.247\,s on 16. Barnes--Hut (build, centers of mass and walk) takes 0.063\,s and 0.0083\,s, so it is 27$\times$ faster on 1 thread and 30$\times$ on 16. With fewer than about 500--1{,}000 points the direct sum wins, on 1 thread and on 16, because there is no tree to build.
 A larger $\theta$ accepts more cells as ``far'': from $\theta=0.1$ to $1$ the walk becomes 42--56$\times$ faster while the error grows from $10^{-5}$ to $4\cdot10^{-2}$. $\theta=0.5$ keeps the error under 1\%.
 
 \section{Predict, then measure: coPapersDBLP}
